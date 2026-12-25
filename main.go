@@ -1,22 +1,27 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
 
 	"github.com/gofiber/fiber/v3"
 	"github.com/joho/godotenv"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 type Todo struct {
-	ID int `json:"id"`
-	Completed bool `json:"completed"`
-	Body string `json:"body"`
+	ID        bson.ObjectID `json:"_id,omitempty" bson:"_id,omitempty"`
+	Completed bool          `json:"completed" bson:"completed"`
+	Body      string        `json:"body" bson:"body"`
 }
 
+var collection *mongo.Collection
 
-func main(){
+func main() {
 	fmt.Println("starting go with freecodecamp")
 
 	// var firstName string = "Siddhant"
@@ -24,61 +29,126 @@ func main(){
 
 	// fmt.Println(firstName,lastName)
 
-	err := godotenv.Load(".env");
+	err := godotenv.Load(".env")
 	if err != nil {
-		log.Fatal("Error loading .env file");
+		log.Fatal("Error loading .env file")
 	}
 
-	PORT := os.Getenv("PORT");
+	MONGO_URI := os.Getenv("MONGO_URI")
 
-	app := fiber.New();
+	clientOptions := options.Client().ApplyURI(MONGO_URI)
+	client, err := mongo.Connect(clientOptions)
 
-	todos := []Todo{}
+	if err != nil {
+		log.Fatal(err)
+	}
 
-	app.Get("/",func(c fiber.Ctx) error {
-		return c.Status(200).JSON(todos)
-	})
+	defer client.Disconnect(context.Background())
 
-	app.Post("/api/todos",func(c fiber.Ctx) error {
-		todo := &Todo{} // {id: 0, completed: false, body=""}
-		if err := c.Bind().Body(todo); err != nil{
+	err = client.Ping(context.Background(), nil)
+
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	fmt.Println("Connected to MONGODB ATLAS")
+
+	collection = client.Database("golang").Collection("todos")
+
+	app := fiber.New()
+
+	app.Get("/api/todos", getTodos)
+	app.Post("/api/todos",createTodos);
+	app.Patch("/api/todo/:id",patchTodo);
+	app.Delete("/api/todo/:id",deleteTodo);
+
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "4000"
+	}
+
+	log.Fatal(app.Listen("0.0.0.0:" + port))
+}
+
+func getTodos(c fiber.Ctx) error {
+	var todos []Todo
+
+	cursor, err := collection.Find(context.Background(), bson.M{})
+
+	if err != nil {
+		return err
+	}
+
+	defer cursor.Close(context.Background())
+
+	for cursor.Next(context.Background()) {
+		var todo Todo
+		if err := cursor.Decode(&todo); err != nil {
 			return err
 		}
+		todos = append(todos, todo)
+	}
 
-		if todo.Body == "" {
-			return c.Status(400).JSON(fiber.Map{"error":"Todod body is required"})
-		}
+	return c.JSON(todos)
+}
 
-		todo.ID = len(todos)+1;
-		todos = append(todos, *todo);
+func createTodos(c fiber.Ctx) error {
+	todo := new(Todo)
 
-		return c.Status(200).JSON(todo);
-	})
+	if err := c.Bind().Body(todo); err != nil{
+		return err;
+	}
 
-	app.Patch("/api/todos/:id",func(c fiber.Ctx) error {
-		id := c.Params("id")
+	if todo.Body == "" {
+		return c.Status(400).JSON(fiber.Map{"error":"body can't be empty"})
+	}
 
-		for i, todo := range todos{
-			if fmt.Sprint(todo.ID) == id {
-				todos[i].Completed = true
-				return c.Status(200).JSON(todo)
-			}
-		}
-		return c.Status(404).JSON(fiber.Map{"msg":"todo not found"});
-	})
+	insertResult, err := collection.InsertOne(context.Background(),todo);
 
-	app.Delete("/api/todos/:id",func(c fiber.Ctx) error {
-		id := c.Params("id")
+	if err != nil {
+		return err
+	}
 
-		for i, todo := range todos{
-			if fmt.Sprint(todo.ID) == id {
-				todos = append(todos[:i],todos[i+1:]...);
-				return c.Status(200).JSON(todos)
-			}
-		}
+	todo.ID = insertResult.InsertedID.(bson.ObjectID)
 
-		return c.Status(404).JSON(fiber.Map{"msg":"todo not found"})
-	})
+	return c.Status(201).JSON(todo)
+}
 
-	log.Fatal(app.Listen(":"+PORT))
+func patchTodo(c fiber.Ctx) error {
+	id := c.Params("id")
+	objectId,err := bson.ObjectIDFromHex(id);
+
+	if err != nil {
+		return c.Status(400).JSON(fiber.Map{"error":"Invalid todo ID"})
+	}
+
+	filter := bson.M{"_id":objectId}
+	update := bson.M{"$set":bson.M{"completed":true}}
+
+	_, err = collection.UpdateOne(context.Background(),filter,update);
+
+	if err!=nil{
+		return err
+	}
+
+	return c.Status(200).JSON(fiber.Map{"msg":"success"});
+
+}
+func deleteTodo(c fiber.Ctx) error {
+	id := c.Params("id")
+	objectId,err := bson.ObjectIDFromHex(id);
+
+	if err != nil {
+		return c.Status(400).JSON(fiber.Map{"error":"Invalid todo ID"})
+	}
+	
+	filter := bson.M{"_id":objectId}
+
+	_,err = collection.DeleteOne(context.Background(),filter)
+
+	if err!=nil{
+		return err
+	}
+
+	return c.Status(200).JSON(fiber.Map{"msg":"success"});
 }
